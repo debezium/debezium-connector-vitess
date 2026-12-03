@@ -5,20 +5,16 @@
  */
 package io.debezium.connector.vitess.connection;
 
-import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.debezium.DebeziumException;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.vitess.Vgtid;
 import io.debezium.connector.vitess.VitessConnector;
@@ -31,7 +27,6 @@ import io.grpc.ClientInterceptor;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
-import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.AbstractStub;
 import io.grpc.stub.MetadataUtils;
@@ -43,7 +38,6 @@ import io.vitess.proto.Vtgate;
 import io.vitess.proto.grpc.VitessGrpc;
 
 import binlogdata.Binlogdata;
-import binlogdata.Binlogdata.VEvent;
 
 /**
  * Connection to VTGate to replication messages. Also connect to VTCtld to get the latest {@link
@@ -122,179 +116,8 @@ public class VitessReplicationConnection implements ReplicationConnection {
             stub = stub.withInterceptors(attachHeadersInterceptor);
         }
 
-        StreamObserver<Vtgate.VStreamResponse> responseObserver = new StreamObserver<Vtgate.VStreamResponse>() {
-            private List<VEvent> bufferedEvents = new ArrayList<>();
-            private Vgtid newVgtid;
-            private boolean beginEventSeen;
-            private boolean commitEventSeen;
-            private int numOfRowEvents;
-            private int numResponses;
-            private boolean isInVStreamCopy = vgtid.willTriggerVStreamCopy();
-
-            @Override
-            public void onNext(Vtgate.VStreamResponse response) {
-                LOGGER.debug("Received {} VEvents in the VStreamResponse:",
-                        response.getEventsCount());
-                boolean sendNow = false;
-                boolean heartbeatReceived = false;
-                for (VEvent event : response.getEventsList()) {
-                    LOGGER.debug("VEvent: {}", event);
-                    switch (event.getType()) {
-                        case ROW:
-                            numOfRowEvents++;
-                            break;
-                        case VGTID:
-                            // We always use the latest VGTID if any.
-                            if (newVgtid != null) {
-                                if (newVgtid.getRawVgtid().getShardGtidsList().stream().findFirst().map(s -> s.getTablePKsCount() == 0).orElse(false)
-                                        && event.getVgtid().getShardGtidsList().stream().findFirst().map(s -> 0 < s.getTablePKsCount()).orElse(false)) {
-                                    LOGGER.info("Received more than one VGTID events during a copy operation and the previous one is {}. Using the latest: {}",
-                                            newVgtid.toString(),
-                                            event.getVgtid().toString());
-                                }
-                                else {
-                                    LOGGER.warn("Received more than one VGTID events and the previous one is {}. Using the latest: {}",
-                                            newVgtid.toString(),
-                                            event.getVgtid().toString());
-                                }
-                            }
-                            newVgtid = Vgtid.of(event.getVgtid());
-                            break;
-                        case BEGIN:
-                            // We should only see BEGIN before seeing COMMIT.
-                            if (commitEventSeen) {
-                                String msg = "Received BEGIN event after receiving COMMIT event";
-                                setError(msg);
-                                return;
-                            }
-                            if (beginEventSeen) {
-                                String msg = "Received duplicate BEGIN events";
-                                // During a copy operation, we receive the duplicate event once when no record is copied.
-                                String eventTypes = bufferedEvents.stream().map(VEvent::getType).map(Objects::toString).collect(Collectors.joining(", "));
-                                if (eventTypes.equals("BEGIN, FIELD") || eventTypes.equals("BEGIN, FIELD, VGTID") || eventTypes.equals("COPY_COMPLETED, BEGIN, FIELD")
-                                        || eventTypes.equals("COPY_COMPLETED, BEGIN, FIELD, VGTID")) {
-                                    msg += String.format(" during a copy operation. No harm to skip the buffered events. Buffered event types: %s",
-                                            eventTypes);
-                                    LOGGER.info(msg);
-                                    reset();
-                                }
-                                else {
-                                    setError(msg);
-                                    return;
-                                }
-                            }
-                            beginEventSeen = true;
-                            break;
-                        case COMMIT:
-                            // We should only see COMMIT after seeing BEGIN.
-                            if (!beginEventSeen) {
-                                String msg = "Received COMMIT event before receiving BEGIN event";
-                                setError(msg);
-                                return;
-                            }
-                            if (commitEventSeen) {
-                                String msg = "Received duplicate COMMIT events";
-                                setError(msg);
-                                return;
-                            }
-                            commitEventSeen = true;
-                            messageDecoder.setCommitTimestamp(Instant.ofEpochSecond(event.getTimestamp()));
-                            break;
-                        case DDL:
-                        case OTHER:
-                            // If receiving DDL and OTHER, process them immediately to rotate vgtid in offset.
-                            // For example, the response can be:
-                            // [VGTID, DDL]. This is an DDL event.
-                            // [VGTID, OTHER]. This is the first response if "current" is used as starting gtid.
-                            sendNow = true;
-                            break;
-                        case HEARTBEAT:
-                            heartbeatReceived = true;
-                            // Mark sendNow true since begin/commit events may not have been received for just heartbeat events
-                            sendNow = true;
-                            break;
-                    }
-                    bufferedEvents.add(event);
-                }
-
-                numResponses++;
-
-                // We only proceed when we receive a complete transaction after seeing both BEGIN and COMMIT events,
-                // OR if sendNow flag is true (meaning we should process buffered events immediately).
-                if ((!beginEventSeen || !commitEventSeen) && !sendNow) {
-                    LOGGER.debug("Received partial transaction: number of responses so far is {}", numResponses);
-                    return;
-                }
-                if (numResponses > 1) {
-                    LOGGER.debug("Processing multi-response transaction: number of responses is {}", numResponses);
-                }
-                // If there is a heartbeat event we do not want to skip (we want to send the heartbeat)
-                if (newVgtid == null && !heartbeatReceived) {
-                    LOGGER.warn("Skipping because no vgtid is found in buffered event types: {}",
-                            bufferedEvents.stream().map(VEvent::getType).map(Objects::toString).collect(Collectors.joining(", ")));
-                    reset();
-                    return;
-                }
-
-                // Send the buffered events that belong to the same transaction.
-                try {
-                    int rowEventSeen = 0;
-                    for (int i = 0; i < bufferedEvents.size(); i++) {
-                        Binlogdata.VEvent event = bufferedEvents.get(i);
-                        if (event.getType() == Binlogdata.VEventType.ROW) {
-                            rowEventSeen++;
-                        }
-                        if (isInVStreamCopy && event.getType() == Binlogdata.VEventType.COPY_COMPLETED) {
-                            isInVStreamCopy = false;
-                        }
-                        messageDecoder.processMessage(bufferedEvents.get(i), processor, newVgtid, isInVStreamCopy);
-                    }
-                }
-                catch (InterruptedException e) {
-                    LOGGER.error("Message processing is interrupted", e);
-                    // Only propagate the first error
-                    error.compareAndSet(null, e);
-                    Thread.currentThread().interrupt();
-                }
-                finally {
-                    reset();
-                }
-            }
-
-            @Override
-            public void onError(Throwable t) {
-                LOGGER.error("VStream streaming onError. Status: {}", Status.fromThrowable(t), t);
-                // Only propagate the first error
-                error.compareAndSet(null, t);
-                reset();
-            }
-
-            @Override
-            public void onCompleted() {
-                LOGGER.info("VStream streaming completed.");
-                reset();
-            }
-
-            private void reset() {
-                bufferedEvents.clear();
-                newVgtid = null;
-                beginEventSeen = false;
-                commitEventSeen = false;
-                numOfRowEvents = 0;
-                numResponses = 0;
-            }
-
-            /**
-             * Create and set an error for error handler and reset.
-             */
-            private void setError(String msg) {
-                msg += String.format(". Buffered event types: %s",
-                        bufferedEvents.stream().map(VEvent::getType).map(Objects::toString).collect(Collectors.joining(", ")));
-                LOGGER.error(msg);
-                error.compareAndSet(null, new DebeziumException(msg));
-                reset();
-            }
-        };
+        StreamObserver<Vtgate.VStreamResponse> responseObserver = new VStreamResponseObserver(
+                messageDecoder, processor, error, vgtid.willTriggerVStreamCopy());
 
         Vtgate.VStreamFlags.Builder vStreamFlagsBuilder = Vtgate.VStreamFlags.newBuilder()
                 .setStopOnReshard(config.getStopOnReshard())

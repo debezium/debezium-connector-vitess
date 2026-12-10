@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -40,6 +41,7 @@ class VStreamResponseObserver implements StreamObserver<Vtgate.VStreamResponse> 
     private final MessageDecoder messageDecoder;
     private final ReplicationMessageProcessor processor;
     private final AtomicReference<Throwable> error;
+    private final Supplier<String> vtgateAddress;
 
     private List<VEvent> bufferedEvents = new ArrayList<>();
     private Vgtid newVgtid;
@@ -51,10 +53,16 @@ class VStreamResponseObserver implements StreamObserver<Vtgate.VStreamResponse> 
 
     VStreamResponseObserver(MessageDecoder messageDecoder, ReplicationMessageProcessor processor,
                             AtomicReference<Throwable> error, boolean isInVStreamCopy) {
+        this(messageDecoder, processor, error, isInVStreamCopy, () -> VtgateAddressInterceptor.UNKNOWN_ADDRESS);
+    }
+
+    VStreamResponseObserver(MessageDecoder messageDecoder, ReplicationMessageProcessor processor,
+                            AtomicReference<Throwable> error, boolean isInVStreamCopy, Supplier<String> vtgateAddress) {
         this.messageDecoder = messageDecoder;
         this.processor = processor;
         this.error = error;
         this.isInVStreamCopy = isInVStreamCopy;
+        this.vtgateAddress = vtgateAddress;
     }
 
     @Override
@@ -189,7 +197,7 @@ class VStreamResponseObserver implements StreamObserver<Vtgate.VStreamResponse> 
 
     @Override
     public void onError(Throwable t) {
-        LOGGER.error("VStream streaming onError. Status: {}", Status.fromThrowable(t), t);
+        LOGGER.error("VStream streaming onError from vtgate {}. Status: {}", vtgateAddress.get(), Status.fromThrowable(t), t);
         // Only propagate the first error
         error.compareAndSet(null, t);
         reset();

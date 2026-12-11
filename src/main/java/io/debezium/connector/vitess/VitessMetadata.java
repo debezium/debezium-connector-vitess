@@ -20,6 +20,7 @@ import org.slf4j.LoggerFactory;
 
 import com.google.protobuf.ByteString;
 
+import io.debezium.DebeziumException;
 import io.debezium.annotation.VisibleForTesting;
 import io.debezium.connector.vitess.connection.VitessReplicationConnection;
 import io.vitess.proto.Query;
@@ -118,7 +119,9 @@ public class VitessMetadata {
         List<String> rows = getFlattenedRowsFromResponse(response);
         List<String> shards = rows.stream().map(fieldValue -> {
             String[] parts = fieldValue.split("/");
-            assert parts != null && parts.length == 2 : String.format("Wrong field format: %s", fieldValue);
+            if (parts.length != 2) {
+                throw new DebeziumException(String.format("Wrong field format: %s", fieldValue));
+            }
             return parts[1];
         }).collect(Collectors.toList());
         return shards;
@@ -169,8 +172,15 @@ public class VitessMetadata {
     }
 
     private static void validateResponse(Vtgate.ExecuteResponse response) {
-        assert response != null && !response.hasError() && response.hasResult()
-                : String.format("Error response: %s", response);
+        if (response == null) {
+            throw new DebeziumException("No response from vtgate");
+        }
+        if (response.hasError()) {
+            throw new DebeziumException(String.format("Error response from vtgate: %s", response.getError().getMessage()));
+        }
+        if (!response.hasResult()) {
+            throw new DebeziumException("Response from vtgate has no result");
+        }
     }
 
     @VisibleForTesting

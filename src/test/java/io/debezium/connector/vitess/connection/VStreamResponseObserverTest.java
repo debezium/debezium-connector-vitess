@@ -36,6 +36,8 @@ public class VStreamResponseObserverTest {
 
     private static final String GTID_1 = "MySQL56/a790d864-9ba1-11ea-99f6-0242ac11000a:1-100";
     private static final String GTID_2 = "MySQL56/a790d864-9ba1-11ea-99f6-0242ac11000a:1-101";
+    private static final String SHARD_1 = "-80";
+    private static final String SHARD_2 = "80-";
 
     private final RecordingDecoder decoder = new RecordingDecoder();
     private final AtomicReference<Throwable> error = new AtomicReference<>();
@@ -146,6 +148,55 @@ public class VStreamResponseObserverTest {
         assertThat(error.get()).isNull();
         assertThat(decoder.types()).containsExactly(VEventType.BEGIN, VEventType.ROW, VEventType.VGTID, VEventType.COMMIT);
         assertThat(decoder.vgtids()).containsOnly(Vgtid.of(rawVgtid(GTID_2)));
+        // The skipped COPY_COMPLETED event still ends the copy phase.
+        assertThat(decoder.copyFlags()).containsOnly(false);
+    }
+
+    @Test
+    public void shouldEndCopyOnlyForShardWhoseCopyCompleted() {
+        VStreamResponseObserver observer = observer(true);
+
+        // vtgate sends a COPY_COMPLETED event with a keyspace and shard when the copy of that shard is done ...
+        observer.onNext(response(vgtid(GTID_1), copyCompleted(SHARD_1)));
+        observer.onNext(response(transaction(SHARD_1, GTID_1)));
+        observer.onNext(response(transaction(SHARD_2, GTID_1)));
+
+        assertThat(error.get()).isNull();
+        assertThat(decoder.fieldCopyFlags()).containsExactly(false, true);
+
+        // ... and one more without a keyspace and shard when the copy of every shard is done.
+        observer.onNext(response(vgtid(GTID_2), copyCompleted(SHARD_2), event(VEventType.COPY_COMPLETED)));
+        observer.onNext(response(transaction(SHARD_2, GTID_2)));
+
+        assertThat(error.get()).isNull();
+        assertThat(decoder.fieldCopyFlags()).containsExactly(false, true, false);
+    }
+
+    @Test
+    public void shouldKeepShardCopyCompletedWhenSkippingDuplicateBegin() {
+        VStreamResponseObserver observer = observer(true);
+
+        // The other shard sends an empty copy batch right after the copy of the first shard is done.
+        observer.onNext(response(copyCompleted(SHARD_1), shardEvent(VEventType.BEGIN, SHARD_2), shardEvent(VEventType.FIELD, SHARD_2)));
+        observer.onNext(response(shardEvent(VEventType.BEGIN, SHARD_2), shardEvent(VEventType.FIELD, SHARD_2),
+                shardEvent(VEventType.ROW, SHARD_2), vgtid(GTID_1), commit(1000L)));
+        observer.onNext(response(transaction(SHARD_1, GTID_2)));
+
+        assertThat(error.get()).isNull();
+        assertThat(decoder.fieldCopyFlags()).containsExactly(true, false);
+    }
+
+    @Test
+    public void shouldKeepCopyCompletedWhenSkippingTransactionWithoutVgtid() {
+        VStreamResponseObserver observer = observer(true);
+
+        observer.onNext(response(event(VEventType.COPY_COMPLETED), event(VEventType.BEGIN), event(VEventType.ROW), commit(1000L)));
+        assertThat(decoder.calls).isEmpty();
+
+        observer.onNext(response(transaction(SHARD_1, GTID_1)));
+
+        assertThat(error.get()).isNull();
+        assertThat(decoder.fieldCopyFlags()).containsExactly(false);
     }
 
     @Test
@@ -251,6 +302,22 @@ public class VStreamResponseObserverTest {
         return VEvent.newBuilder().setType(type).build();
     }
 
+    private static VEvent shardEvent(VEventType type, String shard) {
+        return VEvent.newBuilder().setType(type).setKeyspace(VgtidTest.TEST_KEYSPACE).setShard(shard).build();
+    }
+
+    private static VEvent copyCompleted(String shard) {
+        return shardEvent(VEventType.COPY_COMPLETED, shard);
+    }
+
+    /**
+     * A transaction of one shard, with the FIELD event whose copy flag decides how ENUM and SET values are read.
+     */
+    private static VEvent[] transaction(String shard, String gtid) {
+        return new VEvent[]{ vgtid(gtid), shardEvent(VEventType.BEGIN, shard), shardEvent(VEventType.FIELD, shard),
+                shardEvent(VEventType.ROW, shard), commit(1000L) };
+    }
+
     private static VEvent commit(long timestampSeconds) {
         return VEvent.newBuilder().setType(VEventType.COMMIT).setTimestamp(timestampSeconds).build();
     }
@@ -313,6 +380,10 @@ public class VStreamResponseObserverTest {
 
         private List<Boolean> copyFlags() {
             return calls.stream().map(c -> c.isInVStreamCopy).collect(Collectors.toList());
+        }
+
+        private List<Boolean> fieldCopyFlags() {
+            return calls.stream().filter(c -> c.type == VEventType.FIELD).map(c -> c.isInVStreamCopy).collect(Collectors.toList());
         }
     }
 }

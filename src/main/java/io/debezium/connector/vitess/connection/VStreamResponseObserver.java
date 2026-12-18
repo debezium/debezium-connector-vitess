@@ -7,8 +7,10 @@ package io.debezium.connector.vitess.connection;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -48,6 +50,8 @@ class VStreamResponseObserver implements StreamObserver<Vtgate.VStreamResponse> 
     private int numOfRowEvents;
     private int numResponses;
     private boolean isInVStreamCopy;
+    // Shards ("keyspace/shard") whose copy is done while other shards of the stream may still be copying.
+    private final Set<String> copyCompletedShards = new HashSet<>();
 
     VStreamResponseObserver(MessageDecoder messageDecoder, ReplicationMessageProcessor processor,
                             AtomicReference<Throwable> error, boolean isInVStreamCopy) {
@@ -102,7 +106,7 @@ class VStreamResponseObserver implements StreamObserver<Vtgate.VStreamResponse> 
                             msg += String.format(" during a copy operation. No harm to skip the buffered events. Buffered event types: %s",
                                     eventTypes);
                             LOGGER.info(msg);
-                            reset();
+                            skipBufferedEvents();
                         }
                         else {
                             setError(msg);
@@ -158,7 +162,7 @@ class VStreamResponseObserver implements StreamObserver<Vtgate.VStreamResponse> 
         if (newVgtid == null && !heartbeatReceived) {
             LOGGER.warn("Skipping because no vgtid is found in buffered event types: {}",
                     bufferedEvents.stream().map(VEvent::getType).map(Objects::toString).collect(Collectors.joining(", ")));
-            reset();
+            skipBufferedEvents();
             return;
         }
 
@@ -170,10 +174,8 @@ class VStreamResponseObserver implements StreamObserver<Vtgate.VStreamResponse> 
                 if (event.getType() == Binlogdata.VEventType.ROW) {
                     rowEventSeen++;
                 }
-                if (isInVStreamCopy && event.getType() == Binlogdata.VEventType.COPY_COMPLETED) {
-                    isInVStreamCopy = false;
-                }
-                messageDecoder.processMessage(bufferedEvents.get(i), processor, newVgtid, isInVStreamCopy);
+                updateCopyState(event);
+                messageDecoder.processMessage(bufferedEvents.get(i), processor, newVgtid, isInVStreamCopy(event));
             }
         }
         catch (InterruptedException e) {
@@ -198,6 +200,39 @@ class VStreamResponseObserver implements StreamObserver<Vtgate.VStreamResponse> 
     @Override
     public void onCompleted() {
         LOGGER.info("VStream streaming completed.");
+        reset();
+    }
+
+    /**
+     * Ends the copy phase of one shard, or of the whole stream, when a {@code COPY_COMPLETED} event is seen.
+     * vtgate sends one such event with a keyspace and shard when the copy of that shard is done, and one more
+     * without a keyspace and shard when the copy of every shard in the stream is done.
+     */
+    private void updateCopyState(VEvent event) {
+        if (!isInVStreamCopy || event.getType() != Binlogdata.VEventType.COPY_COMPLETED) {
+            return;
+        }
+        if (event.getKeyspace().isEmpty() && event.getShard().isEmpty()) {
+            isInVStreamCopy = false;
+        }
+        else {
+            copyCompletedShards.add(shardKey(event));
+        }
+    }
+
+    private boolean isInVStreamCopy(VEvent event) {
+        return isInVStreamCopy && !copyCompletedShards.contains(shardKey(event));
+    }
+
+    private static String shardKey(VEvent event) {
+        return event.getKeyspace() + "/" + event.getShard();
+    }
+
+    /**
+     * Drops the buffered events without decoding them, but keeps the end of the copy phase that they may carry.
+     */
+    private void skipBufferedEvents() {
+        bufferedEvents.forEach(this::updateCopyState);
         reset();
     }
 

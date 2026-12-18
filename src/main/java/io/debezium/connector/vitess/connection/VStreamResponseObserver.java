@@ -5,6 +5,8 @@
  */
 package io.debezium.connector.vitess.connection;
 
+import static io.debezium.util.Loggings.maybeRedactSensitiveData;
+
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -71,17 +73,18 @@ class VStreamResponseObserver implements StreamObserver<Vtgate.VStreamResponse> 
                     break;
                 case VGTID:
                     // We always use the latest VGTID if any.
+                    // A VGTID can carry the last copied primary key values of each table, so redact it.
                     if (newVgtid != null) {
                         if (newVgtid.getRawVgtid().getShardGtidsList().stream().findFirst().map(s -> s.getTablePKsCount() == 0).orElse(false)
                                 && event.getVgtid().getShardGtidsList().stream().findFirst().map(s -> 0 < s.getTablePKsCount()).orElse(false)) {
                             LOGGER.info("Received more than one VGTID events during a copy operation and the previous one is {}. Using the latest: {}",
-                                    newVgtid.toString(),
-                                    event.getVgtid().toString());
+                                    maybeRedactSensitiveData(newVgtid),
+                                    maybeRedactSensitiveData(event.getVgtid()));
                         }
                         else {
                             LOGGER.warn("Received more than one VGTID events and the previous one is {}. Using the latest: {}",
-                                    newVgtid.toString(),
-                                    event.getVgtid().toString());
+                                    maybeRedactSensitiveData(newVgtid),
+                                    maybeRedactSensitiveData(event.getVgtid()));
                         }
                     }
                     newVgtid = Vgtid.of(event.getVgtid());

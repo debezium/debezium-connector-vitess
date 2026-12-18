@@ -17,17 +17,24 @@ import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import com.google.protobuf.ByteString;
+
 import io.debezium.DebeziumException;
 import io.debezium.connector.vitess.Vgtid;
 import io.debezium.connector.vitess.VgtidTest;
 import io.debezium.doc.FixFor;
+import io.debezium.junit.logging.LogInterceptor;
+import io.debezium.util.Loggings;
 import io.grpc.Status;
+import io.vitess.proto.Query;
 import io.vitess.proto.Vtgate;
 
 import binlogdata.Binlogdata.ShardGtid;
+import binlogdata.Binlogdata.TableLastPK;
 import binlogdata.Binlogdata.VEvent;
 import binlogdata.Binlogdata.VEventType;
 import binlogdata.Binlogdata.VGtid;
+import ch.qos.logback.classic.Level;
 
 /**
  * Unit tests for the event buffering and ordering rules of {@link VStreamResponseObserver}.
@@ -80,6 +87,33 @@ public class VStreamResponseObserverTest {
 
         assertThat(error.get()).isNull();
         assertThat(decoder.vgtids()).containsOnly(Vgtid.of(rawVgtid(GTID_2)));
+    }
+
+    @Test
+    public void shouldRedactLastPrimaryKeysWhenLoggingVgtids() {
+        String lastPk = "customer-4711";
+        LogInterceptor logInterceptor = new LogInterceptor(VitessReplicationConnection.class);
+        try {
+            LogInterceptor.changeLoggerLevel(Loggings.class.getName(), Level.INFO);
+
+            // During a copy operation: logged at INFO
+            observer(true).onNext(response(vgtid(GTID_1), vgtidWithLastPk(GTID_1, lastPk), event(VEventType.DDL)));
+            // Outside a copy operation: logged at WARN
+            observer(false).onNext(response(vgtidWithLastPk(GTID_1, lastPk), vgtidWithLastPk(GTID_2, lastPk), event(VEventType.DDL)));
+
+            assertThat(logInterceptor.containsMessage(lastPk)).isFalse();
+            assertThat(logInterceptor.containsMessage("Received more than one VGTID events during a copy operation")).isTrue();
+            assertThat(logInterceptor.containsWarnMessage("Received more than one VGTID events and the previous one is [REDACTED]")).isTrue();
+
+            // Sensitive values are only logged when TRACE is enabled for Loggings
+            LogInterceptor.changeLoggerLevel(Loggings.class.getName(), Level.TRACE);
+            observer(false).onNext(response(vgtidWithLastPk(GTID_1, lastPk), vgtidWithLastPk(GTID_2, lastPk), event(VEventType.DDL)));
+            assertThat(logInterceptor.containsMessage(lastPk)).isTrue();
+        }
+        finally {
+            LogInterceptor.changeLoggerLevel(Loggings.class.getName(), Level.INFO);
+            logInterceptor.close();
+        }
     }
 
     @Test
@@ -257,6 +291,21 @@ public class VStreamResponseObserverTest {
 
     private static VEvent vgtid(String gtid) {
         return VEvent.newBuilder().setType(VEventType.VGTID).setVgtid(rawVgtid(gtid)).build();
+    }
+
+    private static VEvent vgtidWithLastPk(String gtid, String lastPk) {
+        TableLastPK tableLastPK = TableLastPK.newBuilder()
+                .setTableName("customers")
+                .setLastpk(Query.QueryResult.newBuilder()
+                        .addFields(Query.Field.newBuilder().setName("id").setType(Query.Type.VARCHAR))
+                        .addRows(Query.Row.newBuilder()
+                                .addLengths(lastPk.length())
+                                .setValues(ByteString.copyFromUtf8(lastPk))))
+                .build();
+        VGtid vgtid = rawVgtid(gtid).toBuilder()
+                .setShardGtids(0, rawVgtid(gtid).getShardGtids(0).toBuilder().addTablePKs(tableLastPK))
+                .build();
+        return VEvent.newBuilder().setType(VEventType.VGTID).setVgtid(vgtid).build();
     }
 
     private static VGtid rawVgtid(String gtid) {

@@ -7,6 +7,7 @@
 package io.debezium.connector.vitess;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
 
@@ -14,7 +15,11 @@ import org.junit.jupiter.api.Test;
 
 import com.google.protobuf.ByteString;
 
+import io.debezium.DebeziumException;
+import io.debezium.config.Configuration;
 import io.vitess.proto.Query;
+import io.vitess.proto.Vtgate;
+import io.vitess.proto.Vtrpc;
 
 public class VitessMetadataTest {
 
@@ -74,5 +79,48 @@ public class VitessMetadataTest {
         assertThat(VitessMetadata.escapeLikePattern("100%")).isEqualTo("100\\%");
         // Backslash must be escaped first so the backslashes added for `_` / `%` are not themselves doubled.
         assertThat(VitessMetadata.escapeLikePattern("a\\b_c")).isEqualTo("a\\\\b\\_c");
+    }
+
+    @Test
+    public void shouldFailGetShardsOnErrorResponse() {
+        Vtgate.ExecuteResponse response = Vtgate.ExecuteResponse.newBuilder()
+                .setError(Vtrpc.RPCError.newBuilder().setCode(Vtrpc.Code.UNAVAILABLE).setMessage("no healthy tablet").build())
+                .build();
+        assertThatThrownBy(() -> metadataReturning(TestHelper.defaultConfig().build(), response).getShards())
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("no healthy tablet");
+        Configuration excludeEmptyShards = TestHelper.defaultConfig().with(VitessConnectorConfig.EXCLUDE_EMPTY_SHARDS, true).build();
+        assertThatThrownBy(() -> metadataReturning(excludeEmptyShards, response).getShards())
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("no healthy tablet");
+    }
+
+    @Test
+    public void shouldFailGetShardsOnResponseWithoutResult() {
+        Vtgate.ExecuteResponse response = Vtgate.ExecuteResponse.newBuilder().build();
+        assertThatThrownBy(() -> metadataReturning(TestHelper.defaultConfig().build(), response).getShards())
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("no result");
+    }
+
+    @Test
+    public void shouldFailGetShardsOnUnexpectedShardFormat() {
+        Vtgate.ExecuteResponse response = Vtgate.ExecuteResponse.newBuilder()
+                .setResult(Query.QueryResult.newBuilder()
+                        .addRows(Query.Row.newBuilder().addLengths(4).setValues(ByteString.copyFromUtf8("ks80")).build())
+                        .build())
+                .build();
+        assertThatThrownBy(() -> metadataReturning(TestHelper.defaultConfig().build(), response).getShards())
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("ks80");
+    }
+
+    private static VitessMetadata metadataReturning(Configuration config, Vtgate.ExecuteResponse response) {
+        return new VitessMetadata(new VitessConnectorConfig(config)) {
+            @Override
+            protected Vtgate.ExecuteResponse executeQuery(String query, String shard) {
+                return response;
+            }
+        };
     }
 }

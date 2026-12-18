@@ -103,7 +103,8 @@ public class VitessReplicationConnection implements ReplicationConnection {
 
         ManagedChannel channel = replaceManagedChannel();
 
-        VitessGrpc.VitessStub stub = newStub(channel);
+        VtgateAddressInterceptor vtgateAddressInterceptor = new VtgateAddressInterceptor();
+        VitessGrpc.VitessStub stub = newStub(channel).withInterceptors(vtgateAddressInterceptor);
 
         Map<String, String> grpcHeaders = config.getGrpcHeaders();
         if (!grpcHeaders.isEmpty()) {
@@ -117,7 +118,7 @@ public class VitessReplicationConnection implements ReplicationConnection {
         }
 
         StreamObserver<Vtgate.VStreamResponse> responseObserver = new VStreamResponseObserver(
-                messageDecoder, processor, error, vgtid.willTriggerVStreamCopy());
+                messageDecoder, processor, error, vgtid.willTriggerVStreamCopy(), vtgateAddressInterceptor::remoteAddress);
 
         Vtgate.VStreamFlags.Builder vStreamFlagsBuilder = Vtgate.VStreamFlags.newBuilder()
                 .setStopOnReshard(config.getStopOnReshard())

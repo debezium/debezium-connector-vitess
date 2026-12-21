@@ -347,4 +347,19 @@ public class VitessValueConverterTest {
         ValueConverter valueConverter = converter.converter(column, field);
         assertThat(valueConverter.convert(new byte[]{ 0x05 })).isEqualTo(new byte[]{ 0x05 });
     }
+
+    @Test
+    public void shouldConverterWorkForEnumColumnWithEmptyMember() throws InterruptedException {
+        decoder.processMessage(TestHelper.newFieldEvent(List.of(
+                new TestHelper.ColumnValue("enum_col", Query.Type.ENUM, Types.INTEGER, "2".getBytes(), 2,
+                        List.of("", "Y", "N"), "enum('','Y','N')"))),
+                null, null, false);
+        Column column = schema.tableFor(TestHelper.defaultTableId()).columnWithName("enum_col");
+        ValueConverter valueConverter = converter.converter(column, new Field("enum", 0, Schema.STRING_SCHEMA));
+
+        assertThat(valueConverter.convert(1)).isEqualTo("");
+        assertThat(valueConverter.convert(2)).isEqualTo("Y");
+        assertThat(valueConverter.convert(3)).isEqualTo("N");
+        assertThat(converter.schemaBuilder(column).parameters().get("allowed")).isEqualTo(",Y,N");
+    }
 }

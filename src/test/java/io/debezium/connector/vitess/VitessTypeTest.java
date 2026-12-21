@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.sql.Types;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
@@ -209,5 +210,24 @@ public class VitessTypeTest {
 
     private Query.Field asFieldWithColumnType(Query.Type type, String columnType) {
         return Query.Field.newBuilder().setType(type).setColumnType(columnType).build();
+    }
+
+    @Test
+    public void shouldResolveEnumAndSetWithEmptyMember() {
+        assertThat(resolveValues(Query.Type.ENUM, "enum('','Y','N')")).containsExactly("", "Y", "N");
+        assertThat(resolveValues(Query.Type.ENUM, "enum('Y','','N')")).containsExactly("Y", "", "N");
+        assertThat(resolveValues(Query.Type.ENUM, "enum('Y','N','')")).containsExactly("Y", "N", "");
+        assertThat(resolveValues(Query.Type.ENUM, "enum('')")).containsExactly("");
+        assertThat(resolveValues(Query.Type.SET, "set('','a','b')")).containsExactly("", "a", "b");
+    }
+
+    @Test
+    public void shouldResolveEnumWithQuoteAtMemberBoundary() {
+        assertThat(resolveValues(Query.Type.ENUM, "enum('''','a')")).containsExactly("'", "a");
+        assertThat(resolveValues(Query.Type.ENUM, "enum('''a','b''')")).containsExactly("'a", "b'");
+    }
+
+    private static List<String> resolveValues(Query.Type type, String columnType) {
+        return VitessType.resolve(Query.Field.newBuilder().setType(type).setColumnType(columnType).build()).getEnumValues();
     }
 }

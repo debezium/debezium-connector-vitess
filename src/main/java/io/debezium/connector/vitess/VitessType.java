@@ -190,27 +190,31 @@ public class VitessType {
         }
 
         StringBuilder sb = new StringBuilder();
-        boolean startCollecting = false;
+        boolean inValue = false;
         char[] chars = definition.toCharArray();
         for (int i = 0; i < chars.length; i++) {
-            if (chars[i] == '\'') {
-                if (chars[i + 1] != '\'') {
-                    if (startCollecting) {
-                        // end of the Enum/Set value, add the Enum/Set value to the result list
-                        values.add(sb.toString());
-                        sb.setLength(0);
-                    }
-                    startCollecting = !startCollecting;
-                }
-                else {
-                    sb.append("'");
-                    // In MySQL, the single quote in the Enum/Set definition "a'b" is escaped and becomes "a''b".
-                    // Skip the second single-quote
-                    i++;
+            char c = chars[i];
+            if (!inValue) {
+                // outside a value, a quote always opens the next value (which may be the empty string '')
+                if (c == '\'') {
+                    inValue = true;
                 }
             }
-            else if (startCollecting) {
-                sb.append(chars[i]);
+            else if (c == '\'') {
+                if (i + 1 < chars.length && chars[i + 1] == '\'') {
+                    // In MySQL, the single quote in the Enum/Set definition "a'b" is escaped and becomes "a''b"
+                    sb.append('\'');
+                    i++;
+                }
+                else {
+                    // end of the Enum/Set value
+                    values.add(sb.toString());
+                    sb.setLength(0);
+                    inValue = false;
+                }
+            }
+            else {
+                sb.append(c);
             }
         }
         return values;
